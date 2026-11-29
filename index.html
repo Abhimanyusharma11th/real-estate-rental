@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Real Estate Rental Marketplace - Working Model</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; margin: 0; background: #f4f6f8; color: #222; }
+  header { background: #1f3a5f; color: #fff; padding: 14px 20px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  header h1 { font-size: 20px; margin: 0; }
+  main { max-width: 1100px; margin: 20px auto; padding: 0 16px; }
+  section { background: #fff; border-radius: 8px; padding: 16px 18px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  h2 { font-size: 17px; margin: 0 0 12px; color: #1f3a5f; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid #e3e7ec; vertical-align: top; }
+  th { background: #eef2f7; }
+  form.inline { display: inline; }
+  input, select, textarea { padding: 6px; margin: 3px 4px 3px 0; border: 1px solid #c5cdd6; border-radius: 4px; font-size: 14px; }
+  button { padding: 6px 12px; border: 0; border-radius: 4px; background: #1f6feb; color: #fff; cursor: pointer; font-size: 13px; margin: 2px; }
+  button.secondary { background: #6b7785; }
+  button.danger { background: #c0392b; }
+  button:disabled { background: #aab3bd; cursor: not-allowed; }
+  .msg { padding: 10px 12px; border-radius: 4px; margin-bottom: 14px; font-size: 14px; }
+  .ok { background: #e8f7ee; color: #17633a; }
+  .err { background: #fdecea; color: #8a1f14; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; background: #e3e7ec; }
+  .Active, .Approved, .Completed, .Available { background: #d7f2e0; }
+  .Pending, .Submitted { background: #fff1cc; }
+  .Rejected, .Leased { background: #f9d6d2; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+  .card { border: 1px solid #e3e7ec; border-radius: 8px; padding: 12px; }
+  .muted { color: #6b7785; font-size: 13px; }
+  .audit { font-family: monospace; font-size: 12px; max-height: 220px; overflow: auto; }
+  .note { font-size: 13px; color: #6b7785; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Real Estate Rental Marketplace</h1>
+  <div>
+    Acting as:
+    <select id="who"></select>
+  </div>
+</header>
+
+<main>
+  <div id="msg"></div>
+  <div id="app"></div>
+</main>
+
+<script>
+/* ---------- Data model (mirrors the PBL report tables) ---------- */
+const KEY = "rental-marketplace-demo-v1";
+
+const USERS = [
+  { id: "U1", name: "Abhimanyu Sharma", role: "owner" },
+  { id: "U2", name: "Prahlad Dubey", role: "tenant" },
+  { id: "U3", name: "Santosh Singh Tomar", role: "tenant" },
+  { id: "U4", name: "Mohammad Jubaid", role: "tenant" },
+];
+
+function seed() {
+  return {
+    users: USERS,
+    properties: [
+      { id: "P1", title: "2 BHK Apartment", city: "Gwalior", area: "Lashkar", type: "Apartment", ownerId: "U1" },
+      { id: "P2", title: "Furnished Studio", city: "Gwalior", area: "Padav", type: "Studio", ownerId: "U1" },
+    ],
+    listings: [
+      { id: "L1", propertyId: "P1", rent: 12000, deposit: 24000, maint: 500, availableFrom: "2026-12-01", available: true },
+      { id: "L2", propertyId: "P2", rent: 6000, deposit: 12000, maint: 0, availableFrom: "2026-12-15", available: true },
+    ],
+    applications: [],
+    leases: [],
+    payments: [],
+    reviews: [],
+    audit: [],
+    seq: 10,
+  };
+}
+
+let DB = JSON.parse(localStorage.getItem(KEY)) || seed();
+let ui = { userId: "U2", role: "tenant", city: "", maxRent: "", msg: null };
+
+function save() { localStorage.setItem(KEY, JSON.stringify(DB)); }
+function uid(prefix) { DB.seq += 1; return prefix + DB.seq; }
+function now() { return new Date().toLocaleString("en-IN"); }
+function log(action, detail) { DB.audit.unshift({ at: now(), action, detail }); }
+function fail(message) { throw new Error(message); }
+function find(list, id) {
+  const item = list.find(x => x.id === id);
+  if (!item) fail("Record not found: " + id);
+  return item;
+}
+function userName(id) { const u = DB.users.find(x => x.id === id); return u ? u.name : id; }
+function propOf(listing) { return find(DB.properties, listing.propertyId); }
+function listingOf(propertyId) { return DB.listings.find(l => l.propertyId === propertyId); }
+function money(n) { return "Rs. " + Number(n).toLocaleString("en-IN"); }
+function esc(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function nonNeg(...values) { return values.every(v => Number.isFinite(v) && v >= 0); }
+
+/* ---------- Business rules and actions ---------- */
+const A = {
+  // Rule 1: only owners publish listings. Rule 4: values must be non-negative.
+  addListing(f) {
+    if (ui.role !== "owner") fail("Only owners can publish listings");
+    const title = (f.title || "").trim();
+    if (!title) fail("Title is required");
+    const rent = Number(f.rent), deposit = Number(f.deposit), maint = Number(f.maint || 0);
+    if (!nonNeg(rent, deposit, maint)) fail("Rent, deposit and charges must be non-negative numbers");
+    const prop = { id: uid("P"), title, city: (f.city || "").trim(), area: (f.area || "").trim(), type: f.type, ownerId: ui.userId };
+    const listing = { id: uid("L"), propertyId: prop.id, rent, deposit, maint, availableFrom: f.from, available: true };
+    DB.properties.push(prop);
+    DB.listings.push(listing);
+    log("Listing published", title);
+    return "Listing published.";
+  },
+
+  // Rent can change later, but existing leases keep the agreed rent (price snapshot).
+  updateRent(listingId, f) {
+    const l = find(DB.listings, listingId);
+    if (propOf(l).ownerId !== ui.userId) fail("You do not own this listing");
+    const rent = Number(f.rent);
+    if (!nonNeg(rent)) fail("Rent must be a non-negative number");
+    l.rent = rent;
+    log("Rent changed", listingId + " to " + rent);
+    return "Advertised rent updated. Existing leases keep their agreed rent.";
+  },
+
+  // Rule 3: unavailable properties cannot receive new applications.
+  apply(listingId) {
+    if (ui.role !== "tenant") fail("Only tenants can apply");
+    const l = find(DB.listings, listingId);
+    if (!l.available) fail("This property is no longer available");
+    if (DB.applications.some(a => a.listingId === listingId && a.tenantId === ui.userId && a.status === "Pending"))
+      fail("You already have a pending application for this listing");
+    const app = { id: uid("A"), listingId, tenantId: ui.userId, status: "Pending",
+      history: [{ status: "Submitted", at: now() }] };
+    DB.applications.push(app);
+    log("Application submitted", app.id);
+    return "Application submitted.";
+  },
+
+  // Rule 8: a lease can be created only from an approved application.
+  // Rule 2/3: approval fails if the listing has already been leased.
+  decide(appId, decision) {
+    const app = find(DB.applications, appId);
+    const l = find(DB.listings, app.listingId);
+    if (propOf(l).ownerId !== ui.userId) fail("You do not own this listing");
+    if (app.status !== "Pending") fail("Application already processed");
+
+    if (decision === "Rejected") {
+      app.status = "Rejected";
+      app.history.push({ status: "Rejected", at: now() });
+      log("Application rejected", app.id);
+      return "Application rejected.";
+    }
+
+    if (!l.available) fail("Listing is already leased");
+    app.status = "Approved";
+    app.history.push({ status: "Approved", at: now() });
+    l.available = false;
+    // Price snapshot: the lease freezes the rent, deposit and charges agreed today.
+    DB.leases.push({ id: uid("C"), appId: app.id, listingId: l.id, propertyId: l.propertyId,
+      tenantId: app.tenantId, rent: l.rent, deposit: l.deposit, maint: l.maint,
+      start: l.availableFrom, status: "Active", depositPaid: false });
+    log("Lease created", app.id + " at rent " + l.rent);
+    return "Approved. Lease created with the rent agreed today.";
+  },
+
+  // Rule 9 and 10: payments reference an active lease; deposit linked to its lease.
+  payDeposit(leaseId) {
+    const c = find(DB.leases, leaseId);
+    if (c.tenantId !== ui.userId) fail("This is not your lease");
+    if (c.status !== "Active") fail("Lease is not active");
+    if (c.depositPaid) fail("Deposit already paid");
+    c.depositPaid = true;
+    DB.payments.push({ id: uid("R"), leaseId, type: "Deposit", amount: c.deposit, at: now() });
+    log("Deposit paid", leaseId);
+    return "Deposit recorded.";
+  },
+
+  payRent(leaseId) {
+    const c = find(DB.leases, leaseId);
+    if (c.tenantId !== ui.userId) fail("This is not your lease");
+    if (c.status !== "Active") fail("Lease is not active");
+    const amount = c.rent + c.maint;
+    DB.payments.push({ id: uid("R"), leaseId, type: "Rent", amount, at: now() });
+    log("Rent paid", leaseId + " " + money(amount));
+    return "Rent payment of " + money(amount) + " recorded.";
+  },
+
+  completeLease(leaseId) {
+    const c = find(DB.leases, leaseId);
+    if (propOf(find(DB.listings, c.listingId)).ownerId !== ui.userId) fail("You do not own this property");
+    if (c.status !== "Active") fail("Only active leases can be completed");
+    c.status = "Completed";
+    find(DB.listings, c.listingId).available = true;
+    log("Lease completed", leaseId);
+    return "Lease completed. Property is available again.";
+  },
+
+  // Rule 11 and 12: reviews only after an active or completed lease; one per tenant per property.
+  review(propertyId, rating, comment) {
+    const r = Number(rating);
+    if (!(r >= 1 && r <= 5)) fail("Rating must be between 1 and 5");
+    const eligible = DB.leases.some(c => c.tenantId === ui.userId && c.propertyId === propertyId &&
+      (c.status === "Active" || c.status === "Completed"));
+    if (!eligible) fail("Reviews are allowed only after an active or completed lease");
+    if (DB.reviews.some(x => x.tenantId === ui.userId && x.propertyId === propertyId))
+      fail("You have already reviewed this property");
+    DB.reviews.push({ id: uid("V"), propertyId, tenantId: ui.userId, rating: r, comment: (comment || "").trim() });
+    log("Review added", propertyId);
+    return "Review saved.";
+  },
+
+  reset() {
+    DB = seed();
+    return "Demo data reset.";
+  },
+};
+
+function run(fn) {
+  try {
+    ui.msg = { ok: true, text: fn() || "Done." };
+  } catch (e) {
+    ui.msg = { ok: false, text: e.message };
+  }
+  save();
+  render();
+}
+
+/* ---------- Views ---------- */
+function ownerView() {
+  const myProps = DB.properties.filter(p => p.ownerId === ui.userId);
+  const myListings = DB.listings.filter(l => myProps.some(p => p.id === l.propertyId));
+  const myListingIds = myListings.map(l => l.id);
+  const apps = DB.applications.filter(a => myListingIds.includes(a.listingId));
+  const leases = DB.leases.filter(c => myListingIds.includes(c.listingId));
+
+  return `
+  <section>
+    <h2>Publish a new listing</h2>
+    <form data-form="listing">
+      <input name="title" placeholder="Title" required>
+      <input name="city" placeholder="City">
+      <input name="area" placeholder="Area">
+      <select name="type"><option>Apartment</option><option>House</option><option>Room</option><option>Studio</option></select>
+      <input name="rent" type="number" min="0" placeholder="Monthly rent" required>
+      <input name="deposit" type="number" min="0" placeholder="Deposit" required>
+      <input name="maint" type="number" min="0" placeholder="Maintenance">
+      <input name="from" type="date" required>
+      <button>Publish</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>My listings</h2>
+    <table>
+      <tr><th>Property</th><th>Location</th><th>Rent</th><th>Deposit</th><th>Available from</th><th>Status</th><th>Change rent</th></tr>
+      ${myListings.map(l => {
+        const p = propOf(l);
+        return `<tr>
+          <td>${esc(p.title)}<div class="muted">${esc(p.type)}</div></td>
+          <td>${esc(p.area)}, ${esc(p.city)}</td>
+          <td>${money(l.rent)}<div class="muted">+ ${money(l.maint)} maint.</div></td>
+          <td>${money(l.deposit)}</td>
+          <td>${esc(l.availableFrom)}</td>
+          <td><span class="badge ${l.available ? "Available" : "Leased"}">${l.available ? "Available" : "Leased"}</span></td>
+          <td><form class="inline" data-form="rent" data-id="${l.id}">
+            <input name="rent" type="number" min="0" value="${l.rent}" style="width:90px">
+            <button>Update</button></form></td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="7" class="muted">No listings yet.</td></tr>`}
+    </table>
+  </section>
+
+  <section>
+    <h2>Applications for my properties</h2>
+    <table>
+      <tr><th>Application</th><th>Tenant</th><th>Property</th><th>Status</th><th>Decision</th></tr>
+      ${apps.map(a => {
+        const l = find(DB.listings, a.listingId);
+        return `<tr>
+          <td>${esc(a.id)}</td>
+          <td>${esc(userName(a.tenantId))}</td>
+          <td>${esc(propOf(l).title)}</td>
+          <td><span class="badge ${a.status}">${a.status}</span></td>
+          <td>${a.status === "Pending"
+            ? `<button data-act="approve" data-id="${a.id}">Approve</button>
+               <button class="danger" data-act="reject" data-id="${a.id}">Reject</button>`
+            : `<span class="muted">${a.history.map(h => esc(h.status) + " (" + esc(h.at) + ")").join(" &rarr; ")}</span>`}</td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="5" class="muted">No applications yet.</td></tr>`}
+    </table>
+  </section>
+
+  <section>
+    <h2>Leases</h2>
+    <table>
+      <tr><th>Lease</th><th>Tenant</th><th>Agreed rent</th><th>Deposit</th><th>Status</th><th></th></tr>
+      ${leases.map(c => `<tr>
+          <td>${esc(c.id)}</td>
+          <td>${esc(userName(c.tenantId))}</td>
+          <td>${money(c.rent)} <div class="muted">(frozen at agreement)</div></td>
+          <td>${money(c.deposit)} ${c.depositPaid ? "(paid)" : "(unpaid)"}</td>
+          <td><span class="badge ${c.status}">${c.status}</span></td>
+          <td>${c.status === "Active" ? `<button class="secondary" data-act="complete" data-id="${c.id}">Mark completed</button>` : ""}</td>
+        </tr>`).join("") || `<tr><td colspan="6" class="muted">No leases yet.</td></tr>`}
+    </table>
+  </section>`;
+}
+
+function tenantView() {
+  const q = ui.city.toLowerCase();
+  const max = ui.maxRent === "" ? Infinity : Number(ui.maxRent);
+  const shown = DB.listings.filter(l => {
+    const p = propOf(l);
+    return (!q || p.city.toLowerCase().includes(q) || p.area.toLowerCase().includes(q)) && l.rent <= max;
+  });
+  const myApps = DB.applications.filter(a => a.tenantId === ui.userId);
+  const myLeases = DB.leases.filter(c => c.tenantId === ui.userId);
+
+  return `
+  <section>
+    <h2>Search rentals</h2>
+    <form data-form="filter">
+      <input name="city" placeholder="City or area" value="${esc(ui.city)}">
+      <input name="maxRent" type="number" min="0" placeholder="Max rent" value="${esc(ui.maxRent)}">
+      <button class="secondary">Filter</button>
+    </form>
+    <div class="grid" style="margin-top:12px">
+      ${shown.map(l => {
+        const p = propOf(l);
+        const pending = DB.applications.some(a => a.listingId === l.id && a.tenantId === ui.userId && a.status === "Pending");
+        return `<div class="card">
+          <strong>${esc(p.title)}</strong><div class="muted">${esc(p.type)} &middot; ${esc(p.area)}, ${esc(p.city)}</div>
+          <div style="margin:8px 0">${money(l.rent)} / month<div class="muted">Deposit ${money(l.deposit)} &middot; maintenance ${money(l.maint)}</div>
+          <div class="muted">Available from ${esc(l.availableFrom)}</div></div>
+          <span class="badge ${l.available ? "Available" : "Leased"}">${l.available ? "Available" : "Leased"}</span>
+          <div style="margin-top:8px">
+            <button data-act="apply" data-id="${l.id}" ${!l.available || pending ? "disabled" : ""}>${pending ? "Applied" : "Apply"}</button>
+          </div>
+        </div>`;
+      }).join("") || `<p class="muted">No listings match your filter.</p>`}
+    </div>
+  </section>
+
+  <section>
+    <h2>My applications</h2>
+    <table>
+      <tr><th>Application</th><th>Property</th><th>Status</th><th>History</th></tr>
+      ${myApps.map(a => {
+        const l = find(DB.listings, a.listingId);
+        return `<tr><td>${esc(a.id)}</td><td>${esc(propOf(l).title)}</td>
+          <td><span class="badge ${a.status}">${a.status}</span></td>
+          <td class="muted">${a.history.map(h => esc(h.status) + " (" + esc(h.at) + ")").join(" &rarr; ")}</td></tr>`;
+      }).join("") || `<tr><td colspan="4" class="muted">No applications yet.</td></tr>`}
+    </table>
+  </section>
+
+  <section>
+    <h2>My leases and payments</h2>
+    ${myLeases.map(c => {
+      const p = find(DB.properties, c.propertyId);
+      const reviewed = DB.reviews.some(r => r.tenantId === ui.userId && r.propertyId === c.propertyId);
+      return `<div class="card" style="margin-bottom:12px">
+        <strong>${esc(p.title)}</strong> <span class="badge ${c.status}">${c.status}</span>
+        <div class="muted">Lease ${esc(c.id)} &middot; agreed rent ${money(c.rent)} &middot; maintenance ${money(c.maint)} &middot; deposit ${money(c.deposit)} ${c.depositPaid ? "(paid)" : "(unpaid)"}</div>
+        <div style="margin-top:8px">
+          ${c.status === "Active" && !c.depositPaid ? `<button data-act="deposit" data-id="${c.id}">Pay deposit</button>` : ""}
+          ${c.status === "Active" ? `<button data-act="rent" data-id="${c.id}">Pay rent</button>` : ""}
+        </div>
+        ${!reviewed ? `<form data-form="review" data-id="${c.propertyId}" style="margin-top:10px">
+            <select name="rating"><option value="5">5 - Excellent</option><option value="4">4 - Good</option><option value="3">3 - Average</option><option value="2">2 - Poor</option><option value="1">1 - Very poor</option></select>
+            <input name="comment" placeholder="Your review" style="width:260px">
+            <button>Submit review</button></form>` : `<div class="muted" style="margin-top:8px">You have reviewed this property.</div>`}
+      </div>`;
+    }).join("") || `<p class="muted">No leases yet. Apply for a property to get started.</p>`}
+    <h2 style="margin-top:16px">Payment history</h2>
+    <table>
+      <tr><th>Lease</th><th>Type</th><th>Amount</th><th>When</th></tr>
+      ${DB.payments.filter(p => myLeases.some(c => c.id === p.leaseId)).map(p =>
+        `<tr><td>${esc(p.leaseId)}</td><td>${esc(p.type)}</td><td>${money(p.amount)}</td><td>${esc(p.at)}</td></tr>`).join("")
+        || `<tr><td colspan="4" class="muted">No payments yet.</td></tr>`}
+    </table>
+  </section>
+
+  <section>
+    <h2>Reviews</h2>
+    ${DB.reviews.map(r => {
+      const p = find(DB.properties, r.propertyId);
+      return `<div class="card" style="margin-bottom:8px"><strong>${esc(p.title)}</strong> &middot; ${r.rating}/5
+        <div class="muted">${esc(userName(r.tenantId))}: ${esc(r.comment)}</div></div>`;
+    }).join("") || `<p class="muted">No reviews yet.</p>`}
+  </section>`;
+}
+
+function auditView() {
+  return `
+  <section>
+    <h2>Audit log <span class="muted">(latest first)</span></h2>
+    <div class="audit">${DB.audit.slice(0, 30).map(e =>
+      `${esc(e.at)} | ${esc(e.action)}: ${esc(e.detail)}`).join("<br>") || "No events yet."}</div>
+    <div class="note">Demo data is saved in this browser only. <button class="secondary" data-act="reset">Reset demo data</button></div>
+  </section>`;
+}
+
+function render() {
+  // Role selector
+  document.getElementById("who").innerHTML = USERS.map(u =>
+    `<option value="${u.id}" ${u.id === ui.userId ? "selected" : ""}>${esc(u.name)} (${u.role})</option>`).join("");
+
+  const msg = ui.msg
+    ? `<div class="msg ${ui.msg.ok ? "ok" : "err"}">${esc(ui.msg.text)}</div>` : "";
+  document.getElementById("msg").innerHTML = msg;
+  document.getElementById("app").innerHTML = (ui.role === "owner" ? ownerView() : tenantView()) + auditView();
+}
+
+/* ---------- Event wiring ---------- */
+document.getElementById("who").addEventListener("change", e => {
+  const u = USERS.find(x => x.id === e.target.value);
+  ui.userId = u.id;
+  ui.role = u.role;
+  ui.msg = null;
+  render();
+});
+
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  const id = b.dataset.id;
+  switch (b.dataset.act) {
+    case "apply": run(() => A.apply(id)); break;
+    case "approve": run(() => A.decide(id, "Approved")); break;
+    case "reject": run(() => A.decide(id, "Rejected")); break;
+    case "complete": run(() => A.completeLease(id)); break;
+    case "deposit": run(() => A.payDeposit(id)); break;
+    case "rent": run(() => A.payRent(id)); break;
+    case "reset": if (confirm("Reset all demo data?")) run(() => A.reset()); break;
+  }
+});
+
+document.addEventListener("submit", e => {
+  e.preventDefault();
+  const form = e.target;
+  const data = Object.fromEntries(new FormData(form));
+  switch (form.dataset.form) {
+    case "listing":
+      data.from = data.from || "";
+      run(() => A.addListing(data)); break;
+    case "rent": run(() => A.updateRent(form.dataset.id, data)); break;
+    case "review": run(() => A.review(form.dataset.id, data.rating, data.comment)); break;
+    case "filter":
+      ui.city = (data.city || "").trim();
+      ui.maxRent = data.maxRent || "";
+      ui.msg = null;
+      render();
+      break;
+  }
+});
+
+render();
+</script>
+</body>
+</html>
